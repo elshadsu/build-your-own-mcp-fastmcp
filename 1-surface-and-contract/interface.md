@@ -32,4 +32,6 @@ Design the server from the questions people will ask it, before you write any co
 ## Your notes
 Where your design differs from `CONTRACT.md`, and why:
 
-- 
+- The design matches the contract for all four operations.
+- The worksheet was completed retrospectively with AI assistance.
+- Three tools read logs, while save_finding writes a Markdown report.

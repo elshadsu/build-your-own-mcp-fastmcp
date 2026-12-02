@@ -8,10 +8,14 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
 from pydantic import Field
 
+from logtriage.errors import e8_past_the_end, e9_finding_exists, e10_is_a_folder
 from logtriage.logs.formats import format_time
+from logtriage.logs.reader import count_lines
 from logtriage.models import Evidence, SaveFindingResult
+from logtriage.paths import screen
 
 SLUG_LIMIT = 60
 _NOT_SLUG = re.compile(r"[^a-z0-9]+", re.ASCII)
@@ -32,18 +36,28 @@ def render(title: str, severity: str, saved: str, summary: str, evidence: list[E
     return "\n".join(lines) + "\n"
 
 
-def register(server: FastMCP, reports: Path) -> None:
+def check_evidence(root: Path, item: Evidence) -> None:
+    """One evidence item: its file is screened like a path (E1, E2), is a file (E10), has the line (E8)."""
+    location, normalized = screen(root, item.file)
+    if location.is_dir():
+        raise ToolError(e10_is_a_folder(normalized))
+    total = count_lines(location)
+    if item.line > total:
+        raise ToolError(e8_past_the_end(item.line, normalized, total))
+
+
+def register(server: FastMCP, root: Path, reports: Path) -> None:
     @server.tool(
         name="save_finding",
         title="Save a finding",
         description=(
-            "Save one finding as a markdown report under the reports folder: a title, a severity, "
-            "a summary and evidence citing a file and line for each point. A finding with the same "
-            "title overwrites the earlier report."
+            "Save one finding as a markdown file under the reports folder: a title, a severity, a "
+            "summary and evidence citing a file and line for each point. A title whose file name "
+            "already exists is refused, and the existing finding is left unchanged."
         ),
         annotations={
             "readOnlyHint": False,
-            "destructiveHint": True,
+            "destructiveHint": False,
             "idempotentHint": False,
             "openWorldHint": False,
         },
@@ -55,9 +69,20 @@ def register(server: FastMCP, reports: Path) -> None:
         evidence: Annotated[list[Evidence], Field(min_length=1, max_length=20)],
     ) -> SaveFindingResult:
         name = slug_of(title)
+        target = reports / f"{name}.md"
+        # 1. The name comes first, then each evidence item in the order given; nothing is written
+        #    until all of them pass.
+        if target.exists() or target.is_symlink():
+            raise ToolError(e9_finding_exists(name))
+        for item in evidence:
+            check_evidence(root, item)
         created = format_time(datetime.now(timezone.utc))
         reports.mkdir(parents=True, exist_ok=True)
-        target = reports / f"{name}.md"
-        # Bytes, so the file holds "\n" line ends on every platform.
-        target.write_bytes(render(title, severity, created, summary, evidence).encode("utf-8"))
+        # Bytes, so the file holds "\n" line ends on every platform. "x" creates the file only
+        # when it is not there, so a finding saved meanwhile is not overwritten.
+        try:
+            with open(target, "xb") as handle:
+                handle.write(render(title, severity, created, summary, evidence).encode("utf-8"))
+        except FileExistsError:
+            raise ToolError(e9_finding_exists(name)) from None
         return SaveFindingResult(name=name, path=f"{name}.md", created=created)

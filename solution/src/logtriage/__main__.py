@@ -25,13 +25,17 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--root", required=True, metavar="DIR", help="log root; every path is resolved under it")
     parser.add_argument("--reports", default="reports", metavar="DIR", help="where save_finding writes (default: reports)")
     parser.add_argument("--read-only", action="store_true", help="do not register save_finding")
+    parser.add_argument("--scan-ttl", type=int, default=900, metavar="SECONDS", help="how long a scan_id works, 1 or more (default: 900)")
     args = parser.parse_args(argv)
+    if args.scan_ttl < 1:
+        print("--scan-ttl must be 1 or more", file=sys.stderr)
+        raise SystemExit(2)
 
     if not _readable_folder(args.root):
         print(f'log root "{args.root}" is not a readable folder', file=sys.stderr)
         raise SystemExit(2)
 
-    server = build_server(Path(args.root).resolve(), Path(args.reports).resolve(), args.read_only)
+    server = build_server(Path(args.root).resolve(), Path(args.reports).resolve(), args.read_only, args.scan_ttl)
     server.run(transport="stdio", show_banner=False)
 
 

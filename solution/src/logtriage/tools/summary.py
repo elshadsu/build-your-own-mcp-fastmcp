@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated
 
@@ -11,9 +11,11 @@ from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import Field
 
-from logtriage.logs.formats import LEVEL_RANK, UNKNOWN, format_time, parse_time_text
+from logtriage.errors import e3_bad_time, e4_until_not_later
+from logtriage.logs.formats import LEVEL_RANK, format_time, parse_time_text
 from logtriage.logs.groups import group_id, pattern_of
-from logtriage.logs.reader import PathOutsideRoot, file_format, list_files, read_lines, resolve_path
+from logtriage.logs.reader import read_lines, resolve_path, skip_reason, walk_files
+from logtriage.scans import MAX_LINES_PER_GROUP, LOCAL, Scan, ScanStore, StoredGroup, new_scan_id
 from logtriage.models import (
     ByLevel,
     Example,
@@ -29,16 +31,23 @@ GROUP_FILES = 5
 
 
 def parse_bound(name: str, value: str | None) -> datetime | None:
-    """Read a `since` or `until` argument; a value that does not read is a tool error."""
+    """Read a `since` or `until` argument; a value that does not read is refused with E3."""
     if value is None:
         return None
     parsed = parse_time_text(value)
     if parsed is None:
-        raise ToolError(
-            f"{name} must be YYYY-MM-DD or YYYY-MM-DDTHH:MM[:SS[.fff]][Z|+HH:MM], got {value!r}"
-        )
+        raise ToolError(e3_bad_time(name))
     return parsed
 
+
+def parse_window(since: str | None, until: str | None) -> tuple[datetime | None, datetime | None]:
+    """Both ends of a window. A bad end is E3 (`since` is reported first); an `until` that is
+    not later than `since` is E4. Times are already cut to whole seconds."""
+    start = parse_bound("since", since)
+    end = parse_bound("until", until)
+    if start is not None and end is not None and end <= start:
+        raise ToolError(e4_until_not_later())
+    return start, end
 
 def in_window(time: datetime | None, since: datetime | None, until: datetime | None) -> bool:
     """since <= time < until; an untimed line is in only a window with no ends."""
@@ -69,9 +78,12 @@ class _Group:
     first: datetime | None = None
     last: datetime | None = None
     files: list[str] = field(default_factory=list)
+    positions: list[tuple[int, int]] = field(default_factory=list)
 
-    def add(self, path: str, time: datetime | None) -> None:
+    def add(self, path: str, time: datetime | None, file_index: int, number: int) -> None:
         self.count += 1
+        if len(self.positions) < MAX_LINES_PER_GROUP:
+            self.positions.append((file_index, number))
         if time is not None:
             if self.first is None or time < self.first:
                 self.first = time
@@ -81,7 +93,7 @@ class _Group:
             self.files.append(path)
 
 
-def register(server: FastMCP, root: Path) -> None:
+def register(server: FastMCP, root: Path, store: ScanStore) -> None:
     @server.tool(
         name="summarize_logs",
         title="Summarize logs",
@@ -99,13 +111,10 @@ def register(server: FastMCP, root: Path) -> None:
         min_level: MinLevel = "warning",
         limit: Annotated[int, Field(ge=1, le=100)] = 20,
     ) -> SummarizeLogsResult:
-        start = parse_bound("since", since)
-        end = parse_bound("until", until)
-        try:
-            _, normalized = resolve_path(root, path)
-            files = list_files(root, path)
-        except (PathOutsideRoot, OSError, ValueError) as exc:
-            raise ToolError(str(exc)) from exc
+        called = datetime.fromtimestamp(store.now(), timezone.utc)
+        start, end = parse_window(since, until)
+        _, normalized = resolve_path(root, path)
+        files = walk_files(root, path)
 
         skipped: list[Skipped] = []
         files_scanned = lines_scanned = lines_in_window = 0
@@ -113,13 +122,18 @@ def register(server: FastMCP, root: Path) -> None:
         last_seen: datetime | None = None
         by_level = {level: 0 for level in LEVEL_RANK}
         groups: dict[tuple[str, str, str], _Group] = {}
+        scanned: list[str] = []
+        scanned_formats: list[str] = []
 
         for log in files:
-            fmt = file_format(log.location)
-            if fmt == UNKNOWN:
-                skipped.append(Skipped(path=log.path, reason="unknown format"))
+            fmt, reason = skip_reason(log)
+            if reason is not None:
+                skipped.append(Skipped(path=log.path, reason=reason))
                 continue
             files_scanned += 1
+            scanned.append(log.path)
+            scanned_formats.append(fmt)
+            file_index = len(scanned) - 1
             for line in read_lines(log.location, fmt):
                 lines_scanned += 1
                 if not in_window(line.time, start, end):
@@ -139,7 +153,7 @@ def register(server: FastMCP, root: Path) -> None:
                 if group is None:
                     example = Example(file=log.path, line=line.number, text=line.text[:TEXT_LIMIT])
                     group = groups[key] = _Group(fmt, line.level, pattern, example)
-                group.add(log.path, line.time)
+                group.add(log.path, line.time, file_index, line.number)
 
         built = [
             Group(
@@ -167,7 +181,10 @@ def register(server: FastMCP, root: Path) -> None:
                 "Raise limit (up to 100) or narrow the path or the window."
             )
         skipped.sort(key=lambda s: s.path.encode("utf-8", "surrogateescape"))
-        return SummarizeLogsResult(
+        expires = called + timedelta(seconds=store.ttl_seconds)
+        result = SummarizeLogsResult(
+            scan_id=new_scan_id(),
+            expires_at=format_time(expires),
             path=normalized,
             since=format_time(start) if start else None,
             until=format_time(end) if end else None,
@@ -184,3 +201,20 @@ def register(server: FastMCP, root: Path) -> None:
             shown=len(shown_groups),
             note=note,
         )
+        store.add(
+            Scan(
+                scan_id=result.scan_id,
+                caller=LOCAL,
+                expires_at=called.timestamp() + store.ttl_seconds,
+                request={"path": normalized, "since": result.since, "until": result.until,
+                         "min_level": min_level, "limit": limit},
+                files=scanned,
+                formats=scanned_formats,
+                groups={
+                    group_id(g.format, g.level, g.pattern): StoredGroup(g.pattern, g.count, g.positions)
+                    for g in groups.values()
+                },
+                summary=result,
+            )
+        )
+        return result

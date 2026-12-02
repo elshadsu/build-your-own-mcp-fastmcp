@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 from typing import Annotated, Literal
 
@@ -31,6 +31,8 @@ class ListLogsResult(BaseModel):
 
 class Evidence(BaseModel):
     """One piece of evidence for a finding: a file and line in the logs, and what it shows."""
+
+    model_config = ConfigDict(extra="forbid")
 
     file: Annotated[str, Field(max_length=500)]
     line: Annotated[int, Field(ge=1)]
@@ -94,6 +96,8 @@ class Group(BaseModel):
 
 
 class SummarizeLogsResult(BaseModel):
+    scan_id: str
+    expires_at: str
     path: str
     since: str | None
     until: str | None
@@ -109,3 +113,32 @@ class SummarizeLogsResult(BaseModel):
     total_groups: int
     shown: int
     note: str
+
+class GroupLine(BaseModel):
+    file: str
+    line: int
+    time: str | None
+    text: str
+
+
+class GroupLinesResult(BaseModel):
+    scan_id: str
+    group_id: str
+    pattern: str
+    lines: list[GroupLine]
+    total: int
+    shown: int
+    note: str
+
+
+class NumberedLine(BaseModel):
+    line: int
+    text: str
+
+
+class ReadLinesResult(BaseModel):
+    file: str
+    start: int
+    end: int
+    total_lines: int
+    lines: list[NumberedLine]

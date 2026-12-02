@@ -10,10 +10,11 @@ from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import Field
 
-from logtriage.logs.formats import UNKNOWN, format_time
-from logtriage.logs.reader import PathOutsideRoot, file_format, list_files, read_lines, resolve_path
+from logtriage.errors import e5_bad_pattern
+from logtriage.logs.formats import format_time
+from logtriage.logs.reader import list_files, read_lines, resolve_path, skip_reason
 from logtriage.models import Match, MinLevel, SearchLogsResult
-from logtriage.tools.summary import TEXT_LIMIT, in_window, level_passes, parse_bound
+from logtriage.tools.summary import TEXT_LIMIT, in_window, level_passes, parse_window
 
 
 def register(server: FastMCP, root: Path) -> None:
@@ -36,23 +37,19 @@ def register(server: FastMCP, root: Path) -> None:
         limit: Annotated[int, Field(ge=1, le=200)] = 50,
         offset: Annotated[int, Field(ge=0)] = 0,
     ) -> SearchLogsResult:
-        start = parse_bound("since", since)
-        end = parse_bound("until", until)
+        start, end = parse_window(since, until)
         try:
             regex = re.compile(pattern, re.ASCII)
         except re.error as exc:
-            raise ToolError(f"pattern is not a valid regular expression: {exc}") from exc
-        try:
-            _, normalized = resolve_path(root, path)
-            files = list_files(root, path)
-        except (PathOutsideRoot, OSError, ValueError) as exc:
-            raise ToolError(str(exc)) from exc
+            raise ToolError(e5_bad_pattern("pattern")) from exc
+        _, normalized = resolve_path(root, path)
+        files = list_files(root, path)
 
         matches: list[Match] = []
         total = 0
         for log in files:
-            fmt = file_format(log.location)
-            if fmt == UNKNOWN:
+            fmt, reason = skip_reason(log)
+            if reason is not None:
                 continue
             for line in read_lines(log.location, fmt):
                 if not in_window(line.time, start, end):

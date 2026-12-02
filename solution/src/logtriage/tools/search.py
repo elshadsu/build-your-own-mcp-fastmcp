@@ -41,7 +41,7 @@ def register(server: FastMCP, root: Path) -> None:
         try:
             regex = re.compile(pattern, re.ASCII)
         except re.error as exc:
-            raise ToolError(e5_bad_pattern("pattern")) from exc
+            raise ToolError(e5_bad_pattern("pattern")) from None
         _, normalized = resolve_path(root, path)
         files = list_files(root, path)
 

@@ -5,11 +5,14 @@ from __future__ import annotations
 from pathlib import Path
 
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
+from fastmcp.server.middleware import Middleware
 
 from logtriage import __version__
 from logtriage import resources
+from logtriage.log_setup import get_logger
 from logtriage.scans import ScanStore
-from logtriage.tools import context, files, findings, search, summary
+from logtriage.tools import context, files, findings, search, summary, timeline
 
 NAME = "log-triage"
 
@@ -40,8 +43,37 @@ def instructions_for(scan_ttl: int) -> str:
     return (
         f"{INSTRUCTIONS} summarize_logs returns a scan_id that works for {lifetime_text(scan_ttl)}; "
         "pass it to group_lines to read one group's lines without scanning again. "
-        "Use read_lines for the lines around one line. Saved findings are listed at triage://reports."
+        "Use read_lines for the lines around one line. Saved findings are listed at triage://reports. "
+        "Use timeline with a scan_id to see how often a pattern occurs over time, and how a number "
+        "in those lines moves."
     )
+
+
+logger = get_logger()
+
+
+class CallLog(Middleware):
+    """One debug line for every tools/call, and the detail of a masked unexpected error at error.
+
+    The middleware wraps the whole call, so a call the schema refuses before the tool runs still
+    writes its line. Nothing logged here reaches the caller.
+    """
+
+    async def on_call_tool(self, context, call_next):
+        name = context.message.name
+        logger.debug("tools/call tool=%s", name)
+        try:
+            return await call_next(context)
+        except ToolError as exc:
+            # The contract's own errors have no cause. A masked unexpected error keeps the
+            # exception that was masked as its cause.
+            cause = exc.__cause__
+            if type(exc) is ToolError and cause is not None:
+                logger.error(
+                    "unexpected error in %s: %r", name, cause,
+                    exc_info=(type(cause), cause, cause.__traceback__),
+                )
+            raise
 
 
 def build_server(
@@ -56,11 +88,13 @@ def build_server(
         cache_scope=FRESHNESS_SCOPE,
         mask_error_details=True,  # an unexpected error reaches the caller without its message
     )
+    server.add_middleware(CallLog())
     store = ScanStore(scan_ttl)
     files.register(server, root)
     summary.register(server, root, store)
     context.register(server, root, store)
     context.register_read_lines(server, root)
+    timeline.register(server, root, store)
     resources.register(server, reports, store)
     search.register(server, root)
     if not read_only:

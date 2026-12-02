@@ -55,3 +55,13 @@ def e5_bad_pattern(field: str) -> str:
 def e9_finding_exists(name: str) -> str:
     """E9: a finding with that file name already exists."""
     return f'a finding named "{name}" already exists. Choose a different title.'
+
+
+def e11_value_pattern_groups() -> str:
+    """E11: a value_pattern without exactly one capture group."""
+    return 'value_pattern must contain exactly one capture group, for example "size=(\\d+)".'
+
+
+def e12_too_many_buckets(buckets: int) -> str:
+    """E12: the window needs more than 500 buckets."""
+    return f"the window needs {buckets} buckets and the limit is 500. Pass a larger bucket_minutes."

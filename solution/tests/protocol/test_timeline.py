@@ -27,10 +27,13 @@ async def refusal(client, scan_id, **args) -> str:
     return " ".join(block.text for block in result.content)
 
 
-def test_the_server_is_version_0_3_0_and_its_instructions_end_with_the_timeline_sentence(server):
-    assert server.version == "0.3.0"
+def test_the_server_is_version_0_4_0_and_its_instructions_hold_the_timeline_sentence_and_then_the_prompt_sentence(server):
+    assert server.version == "0.4.0"
     text = server.instructions
-    assert text.endswith("Use timeline with a scan_id to see how often a pattern occurs over time, and how a number in those lines moves.")
+    assert text.endswith(
+        "Use timeline with a scan_id to see how often a pattern occurs over time, and how a number "
+        "in those lines moves. For a guided investigation, use the triage prompt."
+    )
     assert text == instructions_for(900) and len(text) <= 1000
 
 

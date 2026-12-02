@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import os
 import sys
 from pathlib import Path
 
 from logtriage.app import build_server
+from logtriage.auth import ENV_NAME as TOKENS_ENV, parse_tokens
+from logtriage.http import parse_address, serve_http
 from logtriage.log_setup import LEVELS, configure_logging
 
 
@@ -31,6 +34,10 @@ def main(argv: list[str] | None = None) -> None:
         "--log-level", choices=list(LEVELS), default="warning", metavar="LEVEL",
         help="debug, info, warning or error: the server's own logging threshold (default: warning)",
     )
+    parser.add_argument(
+        "--http", metavar="HOST:PORT", default=None,
+        help="serve streamable HTTP at /mcp on this address instead of stdio, for example 127.0.0.1:8765",
+    )
     args = parser.parse_args(argv)
     if args.scan_ttl < 1:
         print("--scan-ttl must be 1 or more", file=sys.stderr)
@@ -40,9 +47,27 @@ def main(argv: list[str] | None = None) -> None:
         print(f'log root "{args.root}" is not a readable folder', file=sys.stderr)
         raise SystemExit(2)
 
+    address = tokens = None
+    if args.http is not None:
+        try:
+            address = parse_address(args.http)
+        except ValueError as exc:
+            print(exc, file=sys.stderr)
+            raise SystemExit(2)
+        if not os.environ.get(TOKENS_ENV):
+            print(f"{TOKENS_ENV} is required with --http", file=sys.stderr)
+            raise SystemExit(2)
+        try:
+            tokens = parse_tokens(os.environ[TOKENS_ENV])
+        except ValueError as exc:
+            print(exc, file=sys.stderr)
+            raise SystemExit(2)
     configure_logging(args.log_level)
     server = build_server(Path(args.root).resolve(), Path(args.reports).resolve(), args.read_only, args.scan_ttl)
-    server.run(transport="stdio", show_banner=False)
+    if address is None:
+        server.run(transport="stdio", show_banner=False)
+    else:
+        asyncio.run(serve_http(server, *address, tokens, args.log_level))
 
 
 if __name__ == "__main__":

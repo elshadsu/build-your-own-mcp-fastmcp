@@ -18,7 +18,8 @@ from logtriage.logs.formats import format_time
 from logtriage.logs.reader import iter_raw_lines, read_lines, resolve_path
 from logtriage.paths import reopen
 from logtriage.models import GroupLine, GroupLinesResult, NumberedLine, ReadLinesResult
-from logtriage.scans import LOCAL, MAX_LINES_PER_GROUP, ScanStore
+from logtriage.auth import current_caller
+from logtriage.scans import MAX_LINES_PER_GROUP, ScanStore
 
 TEXT_LIMIT = 500
 
@@ -39,7 +40,7 @@ def register(server: FastMCP, root: Path, store: ScanStore) -> None:
         limit: Annotated[int, Field(ge=1, le=200)] = 50,
         offset: Annotated[int, Field(ge=0)] = 0,
     ) -> GroupLinesResult:
-        scan = store.get(LOCAL, scan_id)
+        scan = store.get(current_caller(), scan_id)
         if scan is None:
             raise ToolError(e6_unknown_scan(scan_id))
         group = scan.groups.get(group_id)

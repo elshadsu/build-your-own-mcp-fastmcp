@@ -1,6 +1,6 @@
 [project]
 name = "logtriage"
-version = "0.3.0"
+version = "0.4.0"
 description = "Log Triage: an MCP server that reads, summarizes and searches log files."
 readme = "README.md"
 requires-python = ">=3.13,<3.14"

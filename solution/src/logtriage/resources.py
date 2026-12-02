@@ -8,7 +8,8 @@ from pathlib import Path
 from fastmcp import FastMCP
 from mcp import MCPError
 
-from logtriage.scans import LOCAL, ScanStore
+from logtriage.auth import current_caller
+from logtriage.scans import ScanStore
 
 NOT_FOUND = -32602  # JSON-RPC invalid params, the protocol's resource-not-found code
 
@@ -140,7 +141,7 @@ def register(server: FastMCP, reports: Path, store: ScanStore) -> None:
         mime_type="application/json",
     )
     def scan(scan_id: str) -> str:
-        stored = store.get(LOCAL, scan_id)
+        stored = store.get(current_caller(), scan_id)
         if stored is None:
             raise not_found(f"triage://scans/{scan_id}")
         return json.dumps(stored.summary.model_dump(mode="json"), ensure_ascii=False)

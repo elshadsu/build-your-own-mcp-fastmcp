@@ -65,3 +65,8 @@ def e11_value_pattern_groups() -> str:
 def e12_too_many_buckets(buckets: int) -> str:
     """E12: the window needs more than 500 buckets."""
     return f"the window needs {buckets} buckets and the limit is 500. Pass a larger bucket_minutes."
+
+
+def e13_read_only_caller() -> str:
+    """E13: a read-only caller called save_finding."""
+    return "save_finding is not available to this caller."

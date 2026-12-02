@@ -15,7 +15,8 @@ from logtriage.errors import e3_bad_time, e4_until_not_later
 from logtriage.logs.formats import LEVEL_RANK, format_time, parse_time_text
 from logtriage.logs.groups import group_id, pattern_of
 from logtriage.logs.reader import read_lines, resolve_path, skip_reason, walk_files
-from logtriage.scans import MAX_LINES_PER_GROUP, LOCAL, Scan, ScanStore, StoredGroup, new_scan_id
+from logtriage.auth import current_caller
+from logtriage.scans import MAX_LINES_PER_GROUP, Scan, ScanStore, StoredGroup, new_scan_id
 from logtriage.models import (
     ByLevel,
     Example,
@@ -204,7 +205,7 @@ def register(server: FastMCP, root: Path, store: ScanStore) -> None:
         store.add(
             Scan(
                 scan_id=result.scan_id,
-                caller=LOCAL,
+                caller=current_caller(),
                 expires_at=called.timestamp() + store.ttl_seconds,
                 request={"path": normalized, "since": result.since, "until": result.until,
                          "min_level": min_level, "limit": limit},

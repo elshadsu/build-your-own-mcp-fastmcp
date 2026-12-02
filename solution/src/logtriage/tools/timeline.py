@@ -16,7 +16,8 @@ from logtriage.logs.formats import format_time, parse_time_text
 from logtriage.logs.reader import read_lines
 from logtriage.models import TimelineBucket, TimelineResult
 from logtriage.paths import reopen
-from logtriage.scans import LOCAL, ScanStore
+from logtriage.auth import current_caller
+from logtriage.scans import ScanStore
 
 MAX_BUCKETS = 500
 DAY = 86_400
@@ -84,7 +85,7 @@ def register(server: FastMCP, root: Path, store: ScanStore) -> None:
         value_pattern: Annotated[str | None, Field(min_length=1, max_length=200)] = None,
     ) -> TimelineResult:
         # Refusals, in order: E6, E5 for pattern, E5 for value_pattern, E11, E12.
-        scan = store.get(LOCAL, scan_id)
+        scan = store.get(current_caller(), scan_id)
         if scan is None:
             raise ToolError(e6_unknown_scan(scan_id))
         regex = _compile(pattern, "pattern") if pattern is not None else None

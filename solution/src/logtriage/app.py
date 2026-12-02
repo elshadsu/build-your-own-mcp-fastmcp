@@ -9,7 +9,7 @@ from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import Middleware
 
 from logtriage import __version__
-from logtriage import resources
+from logtriage import prompts, resources
 from logtriage.log_setup import get_logger
 from logtriage.scans import ScanStore
 from logtriage.tools import context, files, findings, search, summary, timeline
@@ -45,7 +45,7 @@ def instructions_for(scan_ttl: int) -> str:
         "pass it to group_lines to read one group's lines without scanning again. "
         "Use read_lines for the lines around one line. Saved findings are listed at triage://reports. "
         "Use timeline with a scan_id to see how often a pattern occurs over time, and how a number "
-        "in those lines moves."
+        "in those lines moves. For a guided investigation, use the triage prompt."
     )
 
 
@@ -96,6 +96,7 @@ def build_server(
     context.register_read_lines(server, root)
     timeline.register(server, root, store)
     resources.register(server, reports, store)
+    prompts.register(server)
     search.register(server, root)
     if not read_only:
         findings.register(server, root, reports)

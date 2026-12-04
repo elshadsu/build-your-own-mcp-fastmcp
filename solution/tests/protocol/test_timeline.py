@@ -28,7 +28,7 @@ async def refusal(client, scan_id, **args) -> str:
 
 
 def test_the_server_is_version_0_4_0_and_its_instructions_hold_the_timeline_sentence_and_then_the_prompt_sentence(server):
-    assert server.version == "0.4.0"
+    assert server.version == "0.5.0"
     text = server.instructions
     assert text.endswith(
         "Use timeline with a scan_id to see how often a pattern occurs over time, and how a number "

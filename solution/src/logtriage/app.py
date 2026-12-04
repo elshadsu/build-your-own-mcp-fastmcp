@@ -4,14 +4,17 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import fastmcp
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from fastmcp.server.middleware import Middleware
+from opentelemetry import trace
 
 from logtriage import __version__
-from logtriage import prompts, resources
+from logtriage import prompts, resources, telemetry
 from logtriage.log_setup import get_logger
 from logtriage.scans import ScanStore
+from logtriage.spans import RequestSpans
 from logtriage.tools import context, files, findings, search, summary, timeline
 
 NAME = "log-triage"
@@ -55,13 +58,19 @@ logger = get_logger()
 class CallLog(Middleware):
     """One debug line for every tools/call, and the detail of a masked unexpected error at error.
 
+    With telemetry enabled the debug line also names the request's trace.
+
     The middleware wraps the whole call, so a call the schema refuses before the tool runs still
     writes its line. Nothing logged here reaches the caller.
     """
 
     async def on_call_tool(self, context, call_next):
         name = context.message.name
-        logger.debug("tools/call tool=%s", name)
+        span = trace.get_current_span().get_span_context()
+        if telemetry.enabled() and span.is_valid:
+            logger.debug("tools/call tool=%s trace_id=%s", name, trace.format_trace_id(span.trace_id))
+        else:
+            logger.debug("tools/call tool=%s", name)
         try:
             return await call_next(context)
         except ToolError as exc:
@@ -80,6 +89,9 @@ def build_server(
     root: Path, reports: Path, read_only: bool = False, scan_ttl: int = DEFAULT_SCAN_TTL
 ) -> FastMCP:
     """Create the server and register its tools."""
+    # FastMCP opens no request spans of its own, whatever FASTMCP_TELEMETRY_MODE says. It still
+    # makes the caller's _meta trace context current, and RequestSpans opens the one SERVER span.
+    fastmcp.settings.telemetry_mode = "propagation_only"
     server = FastMCP(
         name=NAME,
         version=__version__,
@@ -88,6 +100,7 @@ def build_server(
         cache_scope=FRESHNESS_SCOPE,
         mask_error_details=True,  # an unexpected error reaches the caller without its message
     )
+    server.add_middleware(RequestSpans(server))  # first, so the span wraps logging and handlers
     server.add_middleware(CallLog())
     store = ScanStore(scan_ttl)
     files.register(server, root)

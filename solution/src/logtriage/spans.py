@@ -7,7 +7,8 @@ span as its parent, or starts a new trace when there is no valid one. The SDK's 
 parent-based sampler then decides whether the span is recorded.
 
 The span carries protocol identifiers only: the method, a registered tool or prompt name, a served
-resource URI and a fixed error classification. No argument, result or error text reaches it.
+resource URI, the authenticated HTTP caller's principal name as `enduser.id` and a fixed error
+classification. No argument, result, error text, token or header value reaches it.
 """
 from __future__ import annotations
 
@@ -27,6 +28,7 @@ from opentelemetry.trace import SpanKind, Status, StatusCode
 from pydantic import ValidationError as PydanticValidationError
 
 from logtriage import __version__
+from logtriage.auth import current_principal
 
 TRACER_NAME = "logtriage"
 
@@ -119,6 +121,9 @@ class RequestSpans(Middleware):
         if method not in CLIENT_METHODS:
             return UNKNOWN_METHOD, {}
         attributes = {"mcp.method.name": method}
+        principal = current_principal()  # set over HTTP by the bearer check, never over stdio
+        if principal is not None:
+            attributes["enduser.id"] = principal.name
         if method == "tools/call":
             attributes["gen_ai.operation.name"] = "execute_tool"
             name = _param(message, "name")

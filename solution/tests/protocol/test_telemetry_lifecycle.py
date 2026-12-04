@@ -58,7 +58,7 @@ def receiver():
     running.close()
 
 
-def launch(tmp_path: Path, receiver: Receiver | None, *extra: str) -> subprocess.Popen:
+def launch(tmp_path: Path, receiver: Receiver | None, *extra: str, env_extra: dict | None = None) -> subprocess.Popen:
     root = tmp_path / "root"
     root.mkdir(exist_ok=True)
     (root / "app.log").write_text("2040-01-01T00:00:00.000Z INFO worker ready\n", encoding="utf-8")
@@ -67,6 +67,7 @@ def launch(tmp_path: Path, receiver: Receiver | None, *extra: str) -> subprocess
     env["LOG_TRIAGE_TOKENS"] = "lifecycle-token=tester"
     if receiver is not None:
         env["OTEL_EXPORTER_OTLP_ENDPOINT"] = receiver.url
+    env.update(env_extra or {})
     args = [sys.executable, "-m", "logtriage", "--root", str(root), "--reports", str(tmp_path / "reports"), *extra]
     return subprocess.Popen(
         args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
@@ -174,3 +175,23 @@ def test_a_signal_over_http_flushes_and_exits(tmp_path, receiver, sig):
             proc.kill()
     assert "/v1/traces" in receiver.paths
     assert out == b""
+
+
+def test_an_unreachable_receiver_is_reported_without_endpoint_or_headers(tmp_path):
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]  # closed again: nothing listens here
+    marker = "otlp-credential-marker"
+    proc = launch(tmp_path, None, env_extra={
+        "OTEL_EXPORTER_OTLP_ENDPOINT": f"http://127.0.0.1:{port}",
+        "OTEL_EXPORTER_OTLP_HEADERS": f"authorization=Bearer {marker}",
+    })
+    call_list_logs(proc)
+    proc.stdin.close()
+    started = time.monotonic()
+    out, err = finish(proc)
+    assert time.monotonic() - started < 10, "the flush is bounded"
+    assert_protocol_only(out)
+    text = err.decode("utf-8", "replace")
+    for secret in (marker, "Bearer", str(port)):
+        assert secret not in text, f"stderr names {secret!r}"

@@ -3,19 +3,27 @@
 from __future__ import annotations
 
 import gzip
+import io
 import os
 import zlib
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Iterator
+from typing import BinaryIO, Iterator
+
+from opentelemetry import trace
+from opentelemetry.trace import SpanKind
 
 from logtriage.logs.formats import UNKNOWN, Parser, detect_format
 from logtriage.paths import screen
 
 MAX_FILE_BYTES = 67_108_864  # 64 MiB, decompressed
 MAX_LINE_CHARS = 65_536
-_CHUNK = 1 << 20
+_READ_SIZE = 1 << 16  # one buffered read of the decompressed stream
+READ_SPAN = "logtriage.read"
+
+_tracer = trace.get_tracer("logtriage")
 
 
 class UnreadableFile(Exception):
@@ -90,6 +98,68 @@ def list_files(root: Path, path: str = ".") -> list[LogFile]:
     return [f for f in walk_files(root, path) if not f.symlink]
 
 
+class _Counted(io.RawIOBase):
+    """The decompressed stream of one file, counting the bytes it returns and the line records in them.
+
+    It sits under the read buffer, so read-ahead counts too: these are the bytes the reader
+    produced, not the bytes a caller took from it.
+    """
+
+    def __init__(self, inner: BinaryIO) -> None:
+        self._inner = inner
+        self.bytes = 0
+        self.newlines = 0
+        self._ends_in_newline = True
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        n = self._inner.readinto(buffer)
+        if n:
+            data = memoryview(buffer)[:n]
+            self.bytes += n
+            self.newlines += bytes(data).count(b"\n")
+            self._ends_in_newline = data[n - 1] == 0x0A
+        return n
+
+    @property
+    def lines(self) -> int:
+        """Newline-delimited records, a final nonempty unterminated one (or one cut short) included."""
+        return self.newlines + (0 if self._ends_in_newline else 1)
+
+    def close(self) -> None:
+        try:
+            self._inner.close()
+        finally:
+            super().close()
+
+
+@contextmanager
+def open_log(location: Path) -> Iterator[BinaryIO]:
+    """A buffered decompressed reader of one file, measured by a `logtriage.read` span.
+
+    A name ending in .gz is decompressed as a stream. The span starts once the file is open and
+    ends after the reader is closed. It carries only the work counters, never the path or content.
+    """
+    raw = open(location, "rb", buffering=0)
+    try:
+        inner: BinaryIO = gzip.GzipFile(fileobj=raw, mode="rb") if location.name.endswith(".gz") else raw
+    except BaseException:
+        raw.close()
+        raise
+    counted = _Counted(inner)
+    span = _tracer.start_span(READ_SPAN, kind=SpanKind.INTERNAL)
+    try:
+        with io.BufferedReader(counted, _READ_SIZE) as handle:
+            yield handle
+    finally:
+        if inner is not raw:
+            raw.close()
+        span.set_attributes({"logtriage.files": 1, "logtriage.bytes": counted.bytes, "logtriage.lines": counted.lines})
+        span.end()
+
+
 def iter_raw_lines(location: Path, *, capped: bool = True) -> Iterator[str]:
     """The decoded lines of a file: UTF-8 with replacement, `\\r` before `\\n` dropped, each cut at 65,536.
 
@@ -102,7 +172,7 @@ def iter_raw_lines(location: Path, *, capped: bool = True) -> Iterator[str]:
         if capped and not gz and os.stat(location).st_size > MAX_FILE_BYTES:
             raise FileTooLarge
         total = 0
-        with (gzip.open if gz else open)(location, "rb") as handle:
+        with open_log(location) as handle:
             for raw in handle:
                 total += len(raw)
                 if capped and total > MAX_FILE_BYTES:
@@ -123,35 +193,14 @@ def count_lines(location: Path) -> int:
     return sum(1 for _ in iter_raw_lines(location))
 
 
-def ensure_readable(location: Path) -> None:
-    """Read a file through without parsing it. Raises UnreadableFile or FileTooLarge.
-
-    A scan calls this first, so a skipped file adds nothing to any count, even one that fails
-    halfway through.
-    """
-    gz = location.name.endswith(".gz")
-    try:
-        if not gz and os.stat(location).st_size > MAX_FILE_BYTES:
-            raise FileTooLarge
-        total = 0
-        with (gzip.open if gz else open)(location, "rb") as handle:
-            while chunk := handle.read(_CHUNK):
-                total += len(chunk)
-                if total > MAX_FILE_BYTES:
-                    raise FileTooLarge
-    except FileTooLarge:
-        raise
-    except (EOFError, OSError, zlib.error) as exc:
-        raise UnreadableFile from exc
-
-
 def detect(location: Path) -> tuple[str, bool]:
     """(format, failed): the detected format, and whether decoding failed within the lines read.
 
     A failure makes the format `unknown`, as in list_logs; a scan calls it `unreadable`.
     """
     try:
-        return detect_format(iter_raw_lines(location, capped=False)), False
+        with closing(iter_raw_lines(location, capped=False)) as lines:
+            return detect_format(lines), False
     except (UnreadableFile, FileTooLarge, OSError):
         return UNKNOWN, True
 
@@ -162,10 +211,11 @@ def file_format(location: Path) -> str:
 
 
 def skip_reason(log: LogFile) -> tuple[str, str | None]:
-    """(format, reason): the reason a scan skips a file, None when it reads it.
+    """(format, reason): the reason a scan skips a file before reading its content, None to read it.
 
     The order is the contract's: a symlinked entry, then detection (a failure there is
-    `unreadable`, an unknown format is `unknown format`), then what is met while reading.
+    `unreadable`, an unknown format is `unknown format`), then a plain file over 64 MiB. What the
+    content read itself meets is `read_failure`'s.
     """
     if log.symlink:
         return UNKNOWN, "symlink"
@@ -174,13 +224,12 @@ def skip_reason(log: LogFile) -> tuple[str, str | None]:
         return UNKNOWN, "unreadable"
     if fmt == UNKNOWN:
         return fmt, "unknown format"
-    try:
-        ensure_readable(log.location)
-    except FileTooLarge:
-        return fmt, "too large"
-    except UnreadableFile:
-        return fmt, "unreadable"
     return fmt, None
+
+
+def read_failure(exc: Exception) -> str:
+    """The skip reason of a content read that raised UnreadableFile or FileTooLarge."""
+    return "too large" if isinstance(exc, FileTooLarge) else "unreadable"
 
 
 def read_lines(location: Path, format_name: str) -> Iterator[Line]:

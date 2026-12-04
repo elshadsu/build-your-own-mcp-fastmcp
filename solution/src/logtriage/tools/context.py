@@ -1,6 +1,7 @@
 """The group_lines tool: a group's lines from a scan, read back from the files."""
 from __future__ import annotations
 
+from contextlib import closing
 from pathlib import Path
 from typing import Annotated
 
@@ -58,17 +59,18 @@ def register(server: FastMCP, root: Path, store: ScanStore) -> None:
             relative = scan.files[file_index]
             location = reopen(root, relative)
             remaining = set(numbers)
-            for line in read_lines(location, scan.formats[file_index]):
-                if line.number in remaining:
-                    found[(file_index, line.number)] = GroupLine(
-                        file=relative,
-                        line=line.number,
-                        time=format_time(line.time) if line.time else None,
-                        text=line.text[:TEXT_LIMIT],
-                    )
-                    remaining.discard(line.number)
-                    if not remaining:
-                        break
+            with closing(read_lines(location, scan.formats[file_index])) as lines:
+                for line in lines:
+                    if line.number in remaining:
+                        found[(file_index, line.number)] = GroupLine(
+                            file=relative,
+                            line=line.number,
+                            time=format_time(line.time) if line.time else None,
+                            text=line.text[:TEXT_LIMIT],
+                        )
+                        remaining.discard(line.number)
+                        if not remaining:
+                            break  # closing the reader here ends its read span
 
         lines = [found[p] for p in page if p in found]
         shown = len(lines)

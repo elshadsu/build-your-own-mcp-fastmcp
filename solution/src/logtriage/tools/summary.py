@@ -14,7 +14,15 @@ from pydantic import Field
 from logtriage.errors import e3_bad_time, e4_until_not_later
 from logtriage.logs.formats import LEVEL_RANK, format_time, parse_time_text
 from logtriage.logs.groups import group_id, pattern_of
-from logtriage.logs.reader import read_lines, resolve_path, skip_reason, walk_files
+from logtriage.logs.reader import (
+    FileTooLarge,
+    UnreadableFile,
+    read_failure,
+    read_lines,
+    resolve_path,
+    skip_reason,
+    walk_files,
+)
 from logtriage.auth import current_caller
 from logtriage.scans import MAX_LINES_PER_GROUP, Scan, ScanStore, StoredGroup, new_scan_id
 from logtriage.models import (
@@ -93,6 +101,31 @@ class _Group:
         if not self.files or self.files[-1] != path:
             self.files.append(path)
 
+    def merge(self, other: _Group) -> None:
+        """Add the lines `other` holds from one later file, as if they had been added here."""
+        self.count += other.count
+        self.positions.extend(other.positions[: max(0, MAX_LINES_PER_GROUP - len(self.positions))])
+        if other.first is not None and (self.first is None or other.first < self.first):
+            self.first = other.first
+        if other.last is not None and (self.last is None or other.last > self.last):
+            self.last = other.last
+        for path in other.files:
+            if not self.files or self.files[-1] != path:
+                self.files.append(path)
+
+
+@dataclass
+class _FilePart:
+    """What one file adds to a summary. It counts only once the whole file has been read, so a
+    file that fails halfway adds nothing, and each file is read only once."""
+
+    lines_scanned: int = 0
+    lines_in_window: int = 0
+    first_seen: datetime | None = None
+    last_seen: datetime | None = None
+    by_level: dict[str, int] = field(default_factory=lambda: {level: 0 for level in LEVEL_RANK})
+    groups: dict[tuple[str, str, str], _Group] = field(default_factory=dict)
+
 
 def register(server: FastMCP, root: Path, store: ScanStore) -> None:
     @server.tool(
@@ -128,33 +161,51 @@ def register(server: FastMCP, root: Path, store: ScanStore) -> None:
 
         for log in files:
             fmt, reason = skip_reason(log)
+            file_index = len(scanned)
+            part = _FilePart()
+            if reason is None:
+                try:
+                    for line in read_lines(log.location, fmt):
+                        part.lines_scanned += 1
+                        if not in_window(line.time, start, end):
+                            continue
+                        part.lines_in_window += 1
+                        part.by_level[line.level] += 1
+                        if line.time is not None:
+                            if part.first_seen is None or line.time < part.first_seen:
+                                part.first_seen = line.time
+                            if part.last_seen is None or line.time > part.last_seen:
+                                part.last_seen = line.time
+                        if not level_passes(line.level, min_level):
+                            continue
+                        pattern = pattern_of(line.message)
+                        key = (fmt, line.level, pattern)
+                        group = part.groups.get(key)
+                        if group is None:
+                            example = Example(file=log.path, line=line.number, text=line.text[:TEXT_LIMIT])
+                            group = part.groups[key] = _Group(fmt, line.level, pattern, example)
+                        group.add(log.path, line.time, file_index, line.number)
+                except (FileTooLarge, UnreadableFile) as exc:
+                    reason = read_failure(exc)
             if reason is not None:
                 skipped.append(Skipped(path=log.path, reason=reason))
                 continue
             files_scanned += 1
             scanned.append(log.path)
             scanned_formats.append(fmt)
-            file_index = len(scanned) - 1
-            for line in read_lines(log.location, fmt):
-                lines_scanned += 1
-                if not in_window(line.time, start, end):
-                    continue
-                lines_in_window += 1
-                by_level[line.level] += 1
-                if line.time is not None:
-                    if first_seen is None or line.time < first_seen:
-                        first_seen = line.time
-                    if last_seen is None or line.time > last_seen:
-                        last_seen = line.time
-                if not level_passes(line.level, min_level):
-                    continue
-                pattern = pattern_of(line.message)
-                key = (fmt, line.level, pattern)
-                group = groups.get(key)
-                if group is None:
-                    example = Example(file=log.path, line=line.number, text=line.text[:TEXT_LIMIT])
-                    group = groups[key] = _Group(fmt, line.level, pattern, example)
-                group.add(log.path, line.time, file_index, line.number)
+            lines_scanned += part.lines_scanned
+            lines_in_window += part.lines_in_window
+            for level, count in part.by_level.items():
+                by_level[level] += count
+            if part.first_seen is not None and (first_seen is None or part.first_seen < first_seen):
+                first_seen = part.first_seen
+            if part.last_seen is not None and (last_seen is None or part.last_seen > last_seen):
+                last_seen = part.last_seen
+            for key, group in part.groups.items():
+                if key in groups:
+                    groups[key].merge(group)
+                else:
+                    groups[key] = group
 
         built = [
             Group(

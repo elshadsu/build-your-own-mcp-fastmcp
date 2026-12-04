@@ -12,7 +12,7 @@ from pydantic import Field
 
 from logtriage.errors import e5_bad_pattern
 from logtriage.logs.formats import format_time
-from logtriage.logs.reader import list_files, read_lines, resolve_path, skip_reason
+from logtriage.logs.reader import FileTooLarge, UnreadableFile, list_files, read_lines, resolve_path, skip_reason
 from logtriage.models import Match, MinLevel, SearchLogsResult
 from logtriage.tools.summary import TEXT_LIMIT, in_window, level_passes, parse_window
 
@@ -51,24 +51,33 @@ def register(server: FastMCP, root: Path) -> None:
             fmt, reason = skip_reason(log)
             if reason is not None:
                 continue
-            for line in read_lines(log.location, fmt):
-                if not in_window(line.time, start, end):
-                    continue
-                if not level_passes(line.level, min_level):
-                    continue
-                if not regex.search(line.text):
-                    continue
-                if offset <= total < offset + limit:
-                    matches.append(
-                        Match(
-                            file=log.path,
-                            line=line.number,
-                            time=format_time(line.time) if line.time else None,
-                            level=line.level,
-                            text=line.text[:TEXT_LIMIT],
+            # A file's matches count only once the whole file has been read, so a file that fails
+            # halfway adds nothing, and each file is read only once.
+            found: list[Match] = []
+            count = 0
+            try:
+                for line in read_lines(log.location, fmt):
+                    if not in_window(line.time, start, end):
+                        continue
+                    if not level_passes(line.level, min_level):
+                        continue
+                    if not regex.search(line.text):
+                        continue
+                    if offset <= total + count < offset + limit:
+                        found.append(
+                            Match(
+                                file=log.path,
+                                line=line.number,
+                                time=format_time(line.time) if line.time else None,
+                                level=line.level,
+                                text=line.text[:TEXT_LIMIT],
+                            )
                         )
-                    )
-                total += 1
+                    count += 1
+            except (FileTooLarge, UnreadableFile):
+                continue
+            matches.extend(found)
+            total += count
 
         shown = len(matches)
         note = ""

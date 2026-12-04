@@ -5,10 +5,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
+import mcp.shared._otel
 import pytest
 import pytest_asyncio
 from fastmcp import Client, FastMCP
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
+from logtriage import telemetry
 from logtriage.app import build_server
 from logtriage.logs.formats import format_time
 from logtriage.logs.groups import group_id, pattern_of
@@ -132,3 +138,29 @@ async def corpus_client(corpus: Path, tmp_path: Path):
     """An in-process client on a server whose log root is s3_logs/."""
     async with Client(build_server(corpus.resolve(), (tmp_path / "reports").resolve())) as connected:
         yield connected
+
+
+# ----------------------------------------------------------------- telemetry
+
+_EXPORTER = InMemorySpanExporter()
+_PROVIDER = TracerProvider()
+_PROVIDER.add_span_processor(SimpleSpanProcessor(_EXPORTER))
+
+
+@pytest.fixture
+def spans(monkeypatch) -> InMemorySpanExporter:
+    """Telemetry on for this test, with every ended span kept in memory.
+
+    OpenTelemetry takes one global tracer provider per process, so it is installed once; each test
+    only switches the server's telemetry on for its own run. The in-process client is the MCP
+    SDK's, which opens a CLIENT span of its own and puts it into `_meta`. That span is silenced,
+    so the client sends exactly the `_meta` a test gives it, as a client without tracing does.
+    """
+    if not isinstance(trace.get_tracer_provider(), TracerProvider):
+        trace.set_tracer_provider(_PROVIDER)
+    assert trace.get_tracer_provider() is _PROVIDER, "another tracer provider is installed"
+    monkeypatch.setattr(telemetry, "_provider", _PROVIDER)
+    monkeypatch.setattr(mcp.shared._otel, "_tracer", trace.NoOpTracer())
+    _EXPORTER.clear()
+    yield _EXPORTER
+    _EXPORTER.clear()

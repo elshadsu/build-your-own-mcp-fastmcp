@@ -1,28 +1,20 @@
 """Request spans: one SERVER span per request, named, classified and parented by CONTRACT.md.
 
-The spans go to an in-memory exporter. OpenTelemetry takes one global tracer provider per process,
-so it is installed once; each test only switches the server's telemetry on for its own run. The
-in-process client is the MCP SDK's, which opens a CLIENT span of its own and puts it into `_meta`;
-the tests silence that span, so the client sends exactly the `_meta` a test gives it, as a client
-without tracing does.
+The `spans` fixture (conftest.py) keeps the spans in memory and makes the in-process client send
+exactly the `_meta` a test gives it.
 """
 from __future__ import annotations
 
 import asyncio
 import logging
 
-import mcp.shared._otel
 import pytest
 import pytest_asyncio
 from fastmcp.utilities.tests import asgi_server
 from mcp import MCPError
-from opentelemetry import trace
-from opentelemetry.sdk.trace import TracerProvider
-from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import SpanKind, StatusCode
 
-from logtriage import telemetry
 from logtriage.auth import parse_tokens
 from logtriage.http import app_options
 from logtriage.spans import error_type
@@ -31,24 +23,6 @@ PARENT_TRACE = "4bf92f3577b34da6a3ce929d0e0e4736"
 PARENT_SPAN = "00f067aa0ba902b7"
 SAMPLED = f"00-{PARENT_TRACE}-{PARENT_SPAN}-01"
 UNSAMPLED = f"00-{PARENT_TRACE}-{PARENT_SPAN}-00"
-
-_EXPORTER = InMemorySpanExporter()
-_PROVIDER = TracerProvider()
-_PROVIDER.add_span_processor(SimpleSpanProcessor(_EXPORTER))
-
-
-@pytest.fixture
-def spans(monkeypatch):
-    """Telemetry on for this test, with every ended span kept in memory."""
-    if not isinstance(trace.get_tracer_provider(), TracerProvider):
-        trace.set_tracer_provider(_PROVIDER)
-    assert trace.get_tracer_provider() is _PROVIDER, "another tracer provider is installed"
-    monkeypatch.setattr(telemetry, "_provider", _PROVIDER)
-    monkeypatch.setattr(mcp.shared._otel, "_tracer", trace.NoOpTracer())
-    _EXPORTER.clear()
-    yield _EXPORTER
-    _EXPORTER.clear()
-
 
 def server_spans(exporter: InMemorySpanExporter) -> list:
     return [s for s in exporter.get_finished_spans() if s.kind is SpanKind.SERVER]
